@@ -1,0 +1,6 @@
+bin/
+*.sarif
+report.json
+.idea/
+.vscode/
+.DS_Store
