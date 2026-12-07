@@ -58,3 +58,6 @@ internal/secrets      credential detection and redaction
 - Codex CLI (TOML config), JetBrains, Copilot org policies
 - Windows paths
 - Registry lookups for package age and maintainers (typosquat detection)
+
+## License
+Apache-2.0. See [LICENSE](LICENSE).
