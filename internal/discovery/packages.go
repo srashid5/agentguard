@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"agentguard/internal/model"
@@ -136,14 +137,15 @@ func parsePackage(s *model.MCPServer) {
 	switch kind {
 	case "npm":
 		s.Package, s.PackageVersion = splitNpm(pkg)
-		s.Pinned = isExactVersion(s.PackageVersion)
+		s.Pinned = isFullVersion(s.PackageVersion)
 	case "python":
 		s.Package, s.PackageVersion = splitPython(pkg)
 		s.Pinned = isExactVersion(s.PackageVersion)
 	case "docker":
 		s.Package, s.PackageVersion = splitDocker(pkg)
-		s.Pinned = strings.HasPrefix(s.PackageVersion, "sha256:") ||
-			(s.PackageVersion != "" && s.PackageVersion != "latest")
+		// Tags are mutable; a digest is the real pin. A full version tag is
+		// accepted, a floating one (latest, main, stable, 1, 1.2) is not.
+		s.Pinned = strings.HasPrefix(s.PackageVersion, "sha256:") || isFullVersion(s.PackageVersion)
 	}
 }
 
@@ -174,6 +176,14 @@ func splitDocker(img string) (string, string) {
 	return img, ""
 }
 
+var fullVersionRe = regexp.MustCompile(`^v?\d+\.\d+\.\d+([-+.][0-9A-Za-z.+-]*)?$`)
+
+// isFullVersion requires major.minor.patch. npm resolves a partial version
+// such as pkg@1 or pkg@1.2 to the newest matching release, so it floats.
+func isFullVersion(v string) bool { return fullVersionRe.MatchString(v) }
+
+// isExactVersion accepts any literal version without range syntax. It suits
+// Python, where pkg==1.2 names exactly one release.
 func isExactVersion(v string) bool {
 	if v == "" || v == "latest" || v == "next" || v == "*" {
 		return false

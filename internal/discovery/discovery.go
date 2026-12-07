@@ -403,10 +403,8 @@ func ParseServer(name string, raw map[string]any) *model.MCPServer {
 		s.HeaderKeys = append(s.HeaderKeys, k)
 	}
 	sort.Strings(s.HeaderKeys)
-	for _, a := range s.Args {
-		s.ArgsRedacted = append(s.ArgsRedacted, secrets.RedactString(a))
-	}
-	s.URLRedacted = secrets.RedactString(s.URL)
+	s.ArgsRedacted, _ = secrets.ScanArgs(s.Args)
+	s.URLRedacted, _ = secrets.ScanURL(s.URL)
 	parsePackage(s)
 	return s
 }

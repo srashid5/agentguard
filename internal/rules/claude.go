@@ -8,8 +8,15 @@ import (
 )
 
 var (
-	broadBashRe  = regexp.MustCompile(`^Bash(\(\s*(\*|\*:\*|\*\s\*)?\s*\))?$`)
-	riskyCLIRe   = regexp.MustCompile(`^Bash\(\s*(sudo|rm|aws|gcloud|az|kubectl|helm|terraform|tofu|pulumi|gh|git push|psql|mysql|mongosh|redis-cli|ssh|scp|curl|wget|docker|npm publish|op)\b[^)]*\*`)
+	broadBashRe = regexp.MustCompile(`^Bash(\(\s*(\*|\*:\*|\*\s\*)?\s*\))?$`)
+	// Commands where any wildcard is risky: they are destructive, run
+	// arbitrary statements, or move data off the machine.
+	alwaysRiskyRe = regexp.MustCompile(`^Bash\(\s*(sudo|rm|git push|npm publish|psql|mysql|mongosh|redis-cli|ssh|scp|curl|wget|op)\b[^)]*\*`)
+	// CLIs with read-only subcommands: risky when the wildcard directly
+	// follows the CLI name...
+	bareCLIRe = regexp.MustCompile(`^Bash\(\s*(aws|gcloud|az|kubectl|helm|terraform|tofu|pulumi|gh|docker)\s*(:\s*)?\*`)
+	// ...or when the rule names a subcommand that writes.
+	writeCLIRe   = regexp.MustCompile(`^Bash\(\s*(aws|gcloud|az|kubectl|helm|terraform|tofu|pulumi|gh|docker)\b[^)]*\b(api|apply|attach|cp|create|delete|deploy|destroy|drain|edit|exec|import|install|merge|mv|patch|push|put|remove|replace|rm|rollback|run|scale|set|sync|terminate|uninstall|up|update|upgrade|write)\b[^)]*\*`)
 	secretDenyRe = regexp.MustCompile(`(?i)(\.env|secret|\.ssh|\.aws|credential|\.pem|\.key|id_rsa)`)
 )
 
@@ -79,7 +86,7 @@ func claudeRules(inv *model.Inventory, _ *Context) []model.Finding {
 			switch {
 			case broadBashRe.MatchString(a):
 				broad = append(broad, a)
-			case riskyCLIRe.MatchString(a):
+			case alwaysRiskyRe.MatchString(a), bareCLIRe.MatchString(a), writeCLIRe.MatchString(a):
 				risky = append(risky, a)
 			}
 		}

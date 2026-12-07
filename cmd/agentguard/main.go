@@ -66,6 +66,7 @@ type scanOpts struct {
 	format      string
 	output      string
 	introspect  bool
+	introspectP bool
 	timeout     time.Duration
 	failOn      string
 	minSeverity string
@@ -81,6 +82,7 @@ func newScanFlags(o *scanOpts, stderr io.Writer) *flag.FlagSet {
 	fs.StringVar(&o.format, "format", "text", "output format: text | json | sarif")
 	fs.StringVar(&o.output, "output", "", "write report to this file instead of stdout")
 	fs.BoolVar(&o.introspect, "introspect", false, "START each local (stdio) MCP server to list its tools and check for tool poisoning.\nThis runs the same commands your AI clients run; only use on servers you'd already run.")
+	fs.BoolVar(&o.introspectP, "introspect-project-servers", false, "with --introspect, also START servers defined by repository files (.mcp.json, .cursor/mcp.json, ...).\nThese are skipped by default: a cloned repo can put any command there.")
 	fs.DurationVar(&o.timeout, "timeout", 15*time.Second, "per-server introspection timeout")
 	fs.StringVar(&o.failOn, "fail-on", "", "exit with code 2 if any finding is at or above this severity (low|medium|high|critical)")
 	fs.StringVar(&o.minSeverity, "min-severity", "info", "only report findings at or above this severity")
@@ -136,11 +138,15 @@ func scan(args []string, stdout, stderr io.Writer) int {
 	var prev *state.State
 	statePath := state.DefaultPath(home)
 	if o.introspect {
-		introspectAll(inv, o.timeout, stderr)
+		introspectAll(inv, o.introspectP, o.timeout, stderr)
 		if !o.noState {
-			if prev, err = state.Load(statePath); err != nil {
-				fmt.Fprintln(stderr, "warning: could not read state:", err)
-				prev = nil
+			// A local error: an unreadable state file is a warning, and must
+			// not surface later as the scan's exit status.
+			p, lerr := state.Load(statePath)
+			if lerr != nil {
+				fmt.Fprintln(stderr, "warning: could not read state:", lerr)
+			} else {
+				prev = p
 			}
 		}
 	}
@@ -201,13 +207,36 @@ func scan(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func introspectAll(inv *model.Inventory, timeout time.Duration, stderr io.Writer) {
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 4)
-	for _, s := range inv.Servers {
+// introspectTargets picks the servers to start. Repository-supplied servers
+// are held back unless includeProject is set: their commands come from files
+// the user may never have reviewed, and starting them would run that code.
+func introspectTargets(servers []*model.MCPServer, includeProject bool) (run, skipped []*model.MCPServer) {
+	for _, s := range servers {
 		if s.Transport != "stdio" || s.Disabled || s.Command == "" {
 			continue
 		}
+		if s.Scope == "project" && !includeProject {
+			skipped = append(skipped, s)
+			continue
+		}
+		run = append(run, s)
+	}
+	return run, skipped
+}
+
+func introspectAll(inv *model.Inventory, includeProject bool, timeout time.Duration, stderr io.Writer) {
+	run, skipped := introspectTargets(inv.Servers, includeProject)
+	if len(skipped) > 0 {
+		names := make([]string, len(skipped))
+		for i, s := range skipped {
+			names[i] = s.Name
+		}
+		fmt.Fprintf(stderr, "introspect: not starting %d repository-supplied server(s): %s (review them, then pass --introspect-project-servers)\n",
+			len(skipped), strings.Join(names, ", "))
+	}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+	for _, s := range run {
 		wg.Add(1)
 		go func(s *model.MCPServer) {
 			defer wg.Done()

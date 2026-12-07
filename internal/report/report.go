@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"sort"
 	"strings"
 
@@ -264,7 +265,7 @@ func SARIF(w io.Writer, r *model.Report) error {
 		}
 		if strings.HasPrefix(f.Location, "/") {
 			var l location
-			l.PhysicalLocation.ArtifactLocation.URI = "file://" + f.Location
+			l.PhysicalLocation.ArtifactLocation.URI = (&url.URL{Scheme: "file", Path: f.Location}).String()
 			res.Locations = []location{l}
 		}
 		results = append(results, res)

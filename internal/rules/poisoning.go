@@ -1,8 +1,10 @@
 package rules
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	"agentguard/internal/model"
@@ -44,7 +46,7 @@ func toolRules(inv *model.Inventory, _ *Context) []model.Finding {
 	var out []model.Finding
 	for _, s := range inv.Servers {
 		for _, t := range s.Tools {
-			text := t.Description + "\n" + string(t.InputSchema)
+			text := t.Description + "\n" + schemaText(t.InputSchema)
 			asset := serverAsset(inv, s) + " › tool \"" + t.Name + "\""
 
 			if hu := hiddenUnicode(text); len(hu) > 0 {
@@ -76,6 +78,43 @@ func toolRules(inv *model.Inventory, _ *Context) []model.Finding {
 		}
 	}
 	return out
+}
+
+// schemaText returns every string in an input schema, decoded. The raw JSON
+// cannot be scanned directly: invisible characters, angle brackets and
+// newlines may be written there as \uXXXX and \n escapes.
+func schemaText(raw json.RawMessage) string {
+	var v any
+	if len(raw) == 0 {
+		return ""
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return string(raw)
+	}
+	var parts []string
+	var walk func(any)
+	walk = func(v any) {
+		switch t := v.(type) {
+		case string:
+			parts = append(parts, t)
+		case []any:
+			for _, x := range t {
+				walk(x)
+			}
+		case map[string]any:
+			keys := make([]string, 0, len(t))
+			for k := range t {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				parts = append(parts, k)
+				walk(t[k])
+			}
+		}
+	}
+	walk(v)
+	return strings.Join(parts, "\n")
 }
 
 func snippet(s string, start, end int) string {

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -45,19 +46,36 @@ type Match struct {
 
 func (m Match) String() string { return fmt.Sprintf("%s (%s)", m.Kind, m.Redacted) }
 
-// Scan checks a value against known credential formats.
+// Scan checks a value against known credential formats. Placeholder
+// heuristics apply to the matched text only, so a real credential is still
+// found when the surrounding value merely looks like an example.
 func Scan(value string) (Match, bool) {
-	if IsPlaceholder(value) {
-		return Match{}, false
-	}
 	for _, p := range patterns {
-		if loc := p.re.FindStringIndex(value); loc != nil {
+		for _, loc := range p.re.FindAllStringIndex(value, -1) {
 			hit := value[loc[0]:loc[1]]
+			if placeholderHit(p, hit) {
+				continue
+			}
 			return Match{Kind: p.kind, Redacted: redact(p, hit), Fingerprint: Fingerprint(hit)}, true
 		}
 	}
 	return Match{}, false
 }
+
+// placeholderHit reports whether a pattern match is a stand-in, not a secret.
+func placeholderHit(p pattern, hit string) bool {
+	if p.kind == "url-with-password" {
+		// Judge only the password: scheme://user:PASSWORD@
+		body := strings.TrimSuffix(hit[strings.Index(hit, "://")+3:], "@")
+		if i := strings.Index(body, ":"); i >= 0 {
+			return IsPlaceholder(body[i+1:])
+		}
+		return false
+	}
+	return IsPlaceholder(hit)
+}
+
+var authSchemeRe = regexp.MustCompile(`(?i)^(bearer|basic|token)\s+`)
 
 // ScanNamed checks known formats, then falls back to a sensitive key name
 // carrying a non-placeholder literal value.
@@ -65,10 +83,14 @@ func ScanNamed(name, value string) (Match, bool) {
 	if m, ok := Scan(value); ok {
 		return m, true
 	}
-	if !SensitiveName(name) || IsPlaceholder(value) || len(value) < 8 {
+	if !SensitiveName(name) {
 		return Match{}, false
 	}
-	v := strings.TrimSpace(value)
+	// "Bearer ${TOKEN}" references a secret; judge what follows the scheme.
+	v := authSchemeRe.ReplaceAllString(strings.TrimSpace(value), "")
+	if IsPlaceholder(v) || len(v) < 8 {
+		return Match{}, false
+	}
 	if strings.HasPrefix(v, "/") || strings.HasPrefix(v, "~") || strings.HasPrefix(v, "./") {
 		return Match{}, false // a path to a credential file, not the credential
 	}
@@ -125,6 +147,114 @@ func redact(p pattern, hit string) string {
 func RedactString(s string) string {
 	for _, p := range patterns {
 		s = p.re.ReplaceAllStringFunc(s, func(hit string) string { return redact(p, hit) })
+	}
+	return s
+}
+
+// Hit is a secret found inside an argument list or URL. Where names the
+// location without containing the secret.
+type Hit struct {
+	Where string
+	Match Match
+}
+
+var (
+	argKeyRe    = regexp.MustCompile(`^-{0,2}[A-Za-z_][A-Za-z0-9_.-]*$`)
+	headerArgRe = regexp.MustCompile(`^([A-Za-z][A-Za-z0-9-]*):\s*(.+)$`)
+)
+
+// ScanArgs finds secrets in command arguments and returns a copy that is safe
+// to print. Beyond known token formats it covers values identified only by
+// their name: --api-key=VALUE, --token VALUE, API_KEY=VALUE,
+// "Authorization: Bearer VALUE" and sensitive query parameters of URL arguments.
+func ScanArgs(args []string) (redacted []string, hits []Hit) {
+	if len(args) == 0 {
+		return nil, nil
+	}
+	redacted = make([]string, len(args))
+	done := make([]bool, len(args))
+	for i, a := range args {
+		if done[i] {
+			continue
+		}
+		redacted[i] = RedactString(a)
+		if strings.Contains(a, "://") {
+			r, uh := ScanURL(a)
+			redacted[i] = r
+			for _, h := range uh {
+				h.Where = fmt.Sprintf("arg[%d] %s", i, h.Where)
+				hits = append(hits, h)
+			}
+			continue
+		}
+		if m, ok := Scan(a); ok {
+			hits = append(hits, Hit{fmt.Sprintf("arg[%d]", i), m})
+			continue
+		}
+		if k, v, ok := strings.Cut(a, "="); ok && argKeyRe.MatchString(k) {
+			if m, ok := ScanNamed(strings.TrimLeft(k, "-"), v); ok {
+				redacted[i] = k + "=" + m.Redacted
+				hits = append(hits, Hit{"arg " + k, m})
+			}
+			continue
+		}
+		if h := headerArgRe.FindStringSubmatch(a); h != nil {
+			if m, ok := ScanNamed(h[1], h[2]); ok {
+				redacted[i] = h[1] + ": " + m.Redacted
+				hits = append(hits, Hit{"arg header " + h[1], m})
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") && SensitiveName(a) && i+1 < len(args) {
+			if m, ok := ScanNamed(a, args[i+1]); ok {
+				redacted[i+1] = m.Redacted
+				done[i+1] = true
+				hits = append(hits, Hit{"arg " + a, m})
+			}
+		}
+	}
+	return redacted, hits
+}
+
+// ScanURL finds secrets in a URL (known formats, user:password@ and sensitive
+// query parameters) and returns a copy that is safe to print.
+func ScanURL(raw string) (redacted string, hits []Hit) {
+	if raw == "" {
+		return "", nil
+	}
+	base, frag, hasFrag := strings.Cut(raw, "#")
+	path, query, hasQuery := strings.Cut(base, "?")
+	if m, ok := Scan(path); ok {
+		hits = append(hits, Hit{"url", m})
+	}
+	redacted = RedactString(path)
+	if hasQuery {
+		pairs := strings.Split(query, "&")
+		for i, pair := range pairs {
+			k, v, ok := strings.Cut(pair, "=")
+			if !ok {
+				pairs[i] = RedactString(pair)
+				continue
+			}
+			name, val := unescape(k), unescape(v)
+			if m, ok := ScanNamed(name, val); ok {
+				pairs[i] = k + "=" + m.Redacted
+				hits = append(hits, Hit{"url query " + name, m})
+			} else {
+				pairs[i] = k + "=" + RedactString(v)
+			}
+		}
+		redacted += "?" + strings.Join(pairs, "&")
+	}
+	if hasFrag {
+		redacted += "#" + RedactString(frag)
+	}
+	return redacted, hits
+}
+
+func unescape(s string) string {
+	if u, err := url.QueryUnescape(s); err == nil {
+		return u
 	}
 	return s
 }

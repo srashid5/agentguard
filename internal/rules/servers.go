@@ -37,37 +37,12 @@ func serverRules(inv *model.Inventory, ctx *Context) []model.Finding {
 			v := s.Headers[k]
 			if m, ok := secrets.ScanNamed(k, v); ok {
 				ev = append(ev, fmt.Sprintf("header %s = %s", k, m))
-			} else if strings.EqualFold(k, "authorization") && !secrets.IsPlaceholder(strings.TrimPrefix(v, "Bearer ")) && len(v) > 12 {
-				ev = append(ev, fmt.Sprintf("header %s = literal credential (%d chars)", k, len(v)))
 			}
 		}
-		for i, a := range s.Args {
-			if m, ok := secrets.Scan(a); ok {
-				ev = append(ev, fmt.Sprintf("arg[%d] = %s", i, m))
-				continue
-			}
-			if k, v, ok := strings.Cut(strings.TrimLeft(a, "-"), "="); ok && strings.HasPrefix(a, "-") {
-				if m, ok := secrets.ScanNamed(k, v); ok {
-					ev = append(ev, fmt.Sprintf("arg --%s = %s", k, m))
-				}
-			} else if strings.HasPrefix(a, "-") && secrets.SensitiveName(a) && i+1 < len(s.Args) {
-				if m, ok := secrets.ScanNamed(a, s.Args[i+1]); ok {
-					ev = append(ev, fmt.Sprintf("arg %s = %s", a, m))
-				}
-			}
-		}
-		if s.URL != "" {
-			if m, ok := secrets.Scan(s.URL); ok {
-				ev = append(ev, "url contains "+m.String())
-			} else if u, err := url.Parse(s.URL); err == nil {
-				for k, vs := range u.Query() {
-					for _, v := range vs {
-						if m, ok := secrets.ScanNamed(k, v); ok {
-							ev = append(ev, fmt.Sprintf("url query %s = %s", k, m))
-						}
-					}
-				}
-			}
+		_, argHits := secrets.ScanArgs(s.Args)
+		_, urlHits := secrets.ScanURL(s.URL)
+		for _, h := range append(argHits, urlHits...) {
+			ev = append(ev, fmt.Sprintf("%s = %s", h.Where, h.Match))
 		}
 		if len(ev) > 0 {
 			out = append(out, finding("CRED-001", model.SevHigh, "credentials",

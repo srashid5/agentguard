@@ -54,3 +54,78 @@ func TestRedactString(t *testing.T) {
 		t.Fatalf("RedactString leaked token: %s", out)
 	}
 }
+
+func TestAuthSchemePlaceholderIsNotSecret(t *testing.T) {
+	for _, v := range []string{"Bearer ${GITHUB_TOKEN}", "bearer $TOKEN", "Basic ${env:BASIC}", "token <your-token>"} {
+		if m, ok := ScanNamed("Authorization", v); ok {
+			t.Errorf("ScanNamed(Authorization, %q) = %v, want no match", v, m)
+		}
+	}
+	if _, ok := ScanNamed("Authorization", "Bearer q8w7e6r5t4y3u2i1"); !ok {
+		t.Error("literal bearer token not flagged")
+	}
+}
+
+func TestSecretNextToPlaceholderText(t *testing.T) {
+	cases := map[string]string{
+		"postgresql://admin:S3cretPass@db.example.com:5432/app":                  "url-with-password",
+		"https://your-company.atlassian.net/?t=ghp_" + strings.Repeat("a1B2", 9): "github-token",
+	}
+	for v, want := range cases {
+		if m, ok := Scan(v); !ok || m.Kind != want {
+			t.Errorf("Scan(%.20s…) = %v,%v want %s", v, m.Kind, ok, want)
+		}
+	}
+	for _, v := range []string{
+		"postgresql://admin:${DB_PASSWORD}@db.internal:5432/app",
+		"sk-your-api-key-goes-here-1234567890",
+		"ghp_" + strings.Repeat("x", 36),
+	} {
+		if m, ok := Scan(v); ok {
+			t.Errorf("Scan(%q) = %v, want placeholder ignored", v, m)
+		}
+	}
+}
+
+func TestScanArgsRedactsNamedSecrets(t *testing.T) {
+	const secret = "abcdef1234567890"
+	args := []string{
+		"-y", "some-server",
+		"--api-key=" + secret,
+		"--token", secret,
+		"API_KEY=" + secret,
+		"Authorization: Bearer " + secret,
+		"https://h.io/mcp?api_key=" + secret + "&page=2",
+		"--header", "Authorization: Bearer ${TOKEN}",
+		"--token-file", "/etc/token",
+	}
+	red, hits := ScanArgs(args)
+	if len(red) != len(args) {
+		t.Fatalf("redacted has %d args, want %d", len(red), len(args))
+	}
+	if joined := strings.Join(red, " "); strings.Contains(joined, secret) {
+		t.Fatalf("redacted args leak the secret: %s", joined)
+	}
+	if len(hits) != 5 {
+		t.Errorf("got %d hits, want 5: %+v", len(hits), hits)
+	}
+	for _, keep := range []string{"-y", "some-server", "page=2", "Authorization: Bearer ${TOKEN}", "/etc/token"} {
+		if !strings.Contains(strings.Join(red, " "), keep) {
+			t.Errorf("non-secret %q was lost from %v", keep, red)
+		}
+	}
+}
+
+func TestScanURL(t *testing.T) {
+	const secret = "abcdef1234567890"
+	red, hits := ScanURL("https://user:hunter22pw@h.io/mcp?access_token=" + secret + "&v=1#frag")
+	if strings.Contains(red, secret) || strings.Contains(red, "hunter22pw") {
+		t.Fatalf("redacted URL leaks: %s", red)
+	}
+	if len(hits) != 2 {
+		t.Errorf("got %d hits, want 2: %+v", len(hits), hits)
+	}
+	if red, hits := ScanURL("https://mcp.linear.app/mcp?v=1"); red != "https://mcp.linear.app/mcp?v=1" || len(hits) != 0 {
+		t.Errorf("clean URL changed: %q %+v", red, hits)
+	}
+}

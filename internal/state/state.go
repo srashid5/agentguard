@@ -17,9 +17,11 @@ type State struct {
 	Servers map[string]map[string]string `json:"servers"`
 }
 
-// Key identifies a server across scans.
+// Key identifies a server across scans. It includes the config file, since
+// the same name may be defined in several files (user and managed scope, or
+// VS Code settings.json and mcp.json) for different servers.
 func Key(s *model.MCPServer) string {
-	return s.Client + "|" + s.Project + "|" + s.Name
+	return s.Client + "|" + s.ConfigPath + "|" + s.Project + "|" + s.Name
 }
 
 // DefaultPath is ~/.agentguard/state.json.
